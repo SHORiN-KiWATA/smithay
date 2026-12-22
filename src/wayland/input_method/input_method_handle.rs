@@ -197,6 +197,17 @@ impl InputMethodHandle {
         keyboard.grab.as_ref()?.client()
     }
 
+    /// Whether the input method has grabbed the keyboard since it was last deactivated.
+    ///
+    /// Many input methods release their grab when they are deactivated, and grab the keyboard again when
+    /// they are activated. In the meantime, keys still go to the old grab, if there is one, and get lost.
+    /// A compositor can wait for this before it forwards keys that the user pressed right after a change
+    /// of the focus. But it can't rely on it, since other input methods keep the same grab all the time,
+    /// or never take one.
+    pub fn is_keyboard_grab_current(&self) -> bool {
+        self.inner.lock().unwrap().is_keyboard_grab_current()
+    }
+
     pub(crate) fn set_text_input_rectangle<D: SeatHandler + 'static>(
         &self,
         state: &mut D,

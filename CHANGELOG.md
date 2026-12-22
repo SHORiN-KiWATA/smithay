@@ -315,6 +315,9 @@ corresponding `Renderer` method to every enumerated device. `GpuManager::invalid
 additionally drops the buffers cached for copying between a render and a target node, which no
 `Renderer` owns.
 
+`InputMethodHandle::is_keyboard_grab_current` tells whether the input method grabbed the keyboard since it was
+last deactivated, for compositors that want to hold keys back until it's ready for them.
+
 ### Bugfixes
 
 `LibinputInputBackend` now processes events libinput has queued without making its file descriptor
