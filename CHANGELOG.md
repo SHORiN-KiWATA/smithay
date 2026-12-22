@@ -333,6 +333,11 @@ it is `unavailable`, per the protocol, leaving the existing instance in place. P
 went to the existing instance and the newcomer was dropped untracked. Destroying such an inert
 newcomer no longer clears the active instance, and its requests no longer drive the seat.
 
+`input_method_v2`: text that the input method committed before it heard that the text input of another
+surface became the active one is now dropped. Previously it went there, possibly to another client. This
+relies on the serial of the `commit`, and doesn't drop anything from input methods that get it wrong. What
+the input method sent without a `commit` no longer survives an `activate` either.
+
 `input_method_v2`: destroying a keyboard grab no longer ends the current one, if that is another one. This
 happened when the input method replaced its grab, or when one left that had been told it is `unavailable`.
 

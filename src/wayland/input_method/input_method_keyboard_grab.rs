@@ -26,6 +26,8 @@ use crate::{
 #[derive(Default, Debug)]
 pub(crate) struct InputMethodKeyboard {
     pub grab: Option<ZwpInputMethodKeyboardGrabV2>,
+    /// Whether the input method took the grab after it was last deactivated.
+    pub is_current: bool,
     pub text_input_handle: TextInputHandle,
     pub keymap_id: Option<KeymapFileId>,
 }

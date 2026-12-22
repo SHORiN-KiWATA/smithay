@@ -1,9 +1,9 @@
 use std::{
-    fmt,
+    fmt, mem,
     sync::{Arc, Mutex},
 };
 
-use tracing::warn;
+use tracing::{debug, warn};
 use wayland_protocols_misc::zwp_input_method_v2::server::{
     zwp_input_method_keyboard_grab_v2::ZwpInputMethodKeyboardGrabV2,
     zwp_input_method_v2::{self, ZwpInputMethodV2},
@@ -12,7 +12,10 @@ use wayland_protocols_misc::zwp_input_method_v2::server::{
 use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, Resource, protocol::wl_keyboard::KeymapFormat,
 };
-use wayland_server::{backend::ClientId, protocol::wl_surface::WlSurface};
+use wayland_server::{
+    backend::{ClientId, ObjectId},
+    protocol::wl_surface::WlSurface,
+};
 
 use crate::{
     input::{SeatHandler, keyboard::KeyboardHandle},
@@ -34,10 +37,38 @@ pub(crate) struct InputMethod {
     pub keyboard_grab: InputMethodKeyboardGrab,
 }
 
+impl InputMethod {
+    fn is_keyboard_grab_current(&self) -> bool {
+        let keyboard = self.keyboard_grab.inner.lock().unwrap();
+        keyboard.grab.is_some() && keyboard.is_current
+    }
+}
+
+/// Arguments of the requests that take effect with the next `commit`.
+#[derive(Debug, Default)]
+struct PendingText {
+    delete_surrounding_text: Option<(u32, u32)>,
+    commit_string: Option<String>,
+    preedit_string: Option<(String, i32, i32)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Instance {
     pub object: ZwpInputMethodV2,
     pub serial: u32,
+    /// What the input method sent since its last `commit`.
+    pending: PendingText,
+    /// The surface of the text input that the input method was last activated for.
+    surface: Option<ObjectId>,
+    /// The serial when the input method was last deactivated.
+    deactivated_serial: u32,
+    /// What the input method commits up to this serial was meant for another text input than the one
+    /// that it was last activated for.
+    outdated_serial: u32,
+    /// The serial of the last `commit`.
+    commit_serial: u32,
+    /// Whether the input method seems to get its serials right.
+    counts_serials: bool,
 }
 
 impl Instance {
@@ -45,6 +76,36 @@ impl Instance {
     pub(crate) fn done(&mut self) {
         self.object.done();
         self.serial += 1;
+    }
+
+    /// Resets the state for a text input on the surface.
+    fn reset(&mut self, surface: &WlSurface) {
+        self.pending = PendingText::default();
+        // When the same surface has the text input again, late text still belongs there. Clients can do
+        // that in the middle of composing, for example when the user clicks into the text.
+        let surface = Some(surface.id());
+        if self.surface != surface {
+            self.surface = surface;
+            self.outdated_serial = self.deactivated_serial;
+        }
+    }
+
+    /// Takes note of a `commit`, and returns whether it was meant for another text input than the current
+    /// one, because the input method hadn't heard of the change when it sent it.
+    ///
+    /// When in doubt, it wasn't, since dropping everything that an input method writes is worse than late
+    /// text. The serial alone doesn't tell: ibus 1.5.32 to 1.5.34, for example, start counting from 0
+    /// again whenever a global appears.
+    fn is_commit_outdated(&mut self, serial: u32, grab_is_current: bool) -> bool {
+        if serial == self.serial {
+            self.counts_serials = true;
+        } else if serial > self.serial || serial < self.commit_serial {
+            self.counts_serials = false;
+        }
+        self.commit_serial = serial;
+
+        // Having grabbed the keyboard anew, it must know.
+        self.counts_serials && !grab_is_current && serial <= self.outdated_serial
     }
 }
 
@@ -64,6 +125,12 @@ impl InputMethodHandle {
             inner.instance = Some(Instance {
                 object: instance.clone(),
                 serial: 0,
+                pending: PendingText::default(),
+                surface: None,
+                deactivated_serial: 0,
+                outdated_serial: 0,
+                commit_serial: 0,
+                counts_serials: false,
             });
         }
     }
@@ -154,8 +221,9 @@ impl InputMethodHandle {
     /// Activate input method on the given surface.
     pub(crate) fn activate_input_method<D: SeatHandler + 'static>(&self, state: &mut D, surface: &WlSurface) {
         self.with_input_method(|im| {
-            if let Some(instance) = im.instance.as_ref() {
+            if let Some(instance) = im.instance.as_mut() {
                 instance.object.activate();
+                instance.reset(surface);
                 if let Some(popup) = im.popup_handle.surface.as_mut() {
                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
                     let location = (data.popup_geometry_callback)(state, surface);
@@ -182,6 +250,8 @@ impl InputMethodHandle {
             if let Some(instance) = im.instance.as_mut() {
                 instance.object.deactivate();
                 instance.done();
+                instance.deactivated_serial = instance.serial;
+                im.keyboard_grab.inner.lock().unwrap().is_current = false;
                 if let Some(popup) = im.popup_handle.surface.as_mut() {
                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
                     if popup.get_parent().is_some() {
@@ -260,8 +330,8 @@ where
         }
         match request {
             zwp_input_method_v2::Request::CommitString { text } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
-                    ti.commit_string(Some(text.clone()));
+                self.handle.with_instance(|instance| {
+                    instance.pending.commit_string = Some(text);
                 });
             }
             zwp_input_method_v2::Request::SetPreeditString {
@@ -269,29 +339,47 @@ where
                 cursor_begin,
                 cursor_end,
             } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
-                    ti.preedit_string(Some(text.clone()), cursor_begin, cursor_end);
+                self.handle.with_instance(|instance| {
+                    instance.pending.preedit_string = Some((text, cursor_begin, cursor_end));
                 });
             }
             zwp_input_method_v2::Request::DeleteSurroundingText {
                 before_length,
                 after_length,
             } => {
-                self.text_input_handle.with_active_text_input(|ti, _surface| {
-                    ti.delete_surrounding_text(before_length, after_length);
+                self.handle.with_instance(|instance| {
+                    instance.pending.delete_surrounding_text = Some((before_length, after_length));
                 });
             }
             zwp_input_method_v2::Request::Commit { serial } => {
-                let current_serial = self
-                    .handle
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .instance
-                    .as_ref()
-                    .map(|i| i.serial)
-                    .unwrap_or(0);
+                let mut text = PendingText::default();
+                let mut current_serial = 0;
+                let mut is_outdated = false;
+                self.handle.with_input_method(|im| {
+                    let grab_is_current = im.is_keyboard_grab_current();
+                    if let Some(instance) = im.instance.as_mut() {
+                        text = mem::take(&mut instance.pending);
+                        current_serial = instance.serial;
+                        is_outdated = instance.is_commit_outdated(serial, grab_is_current);
+                    }
+                });
 
+                if is_outdated {
+                    debug!("discarding input method commit for a text input that is not active anymore");
+                    return;
+                }
+
+                self.text_input_handle.with_active_text_input(|ti, _surface| {
+                    if let Some((before_length, after_length)) = text.delete_surrounding_text {
+                        ti.delete_surrounding_text(before_length, after_length);
+                    }
+                    if let Some(string) = text.commit_string.take() {
+                        ti.commit_string(Some(string));
+                    }
+                    if let Some((string, begin, end)) = text.preedit_string.take() {
+                        ti.preedit_string(Some(string), begin, end);
+                    }
+                });
                 self.text_input_handle.done(serial != current_serial);
             }
             zwp_input_method_v2::Request::GetInputPopupSurface { id, surface } => {
@@ -344,6 +432,7 @@ where
                 );
                 let mut keyboard = input_method.keyboard_grab.inner.lock().unwrap();
                 keyboard.grab = Some(instance.clone());
+                keyboard.is_current = true;
                 keyboard.text_input_handle = self.text_input_handle.clone();
                 let guard = self.keyboard_handle.arc.internal.lock().unwrap();
                 instance.repeat_info(guard.repeat_rate, guard.repeat_delay);
