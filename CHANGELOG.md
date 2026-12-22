@@ -333,6 +333,9 @@ it is `unavailable`, per the protocol, leaving the existing instance in place. P
 went to the existing instance and the newcomer was dropped untracked. Destroying such an inert
 newcomer no longer clears the active instance, and its requests no longer drive the seat.
 
+`input_method_v2`: destroying a keyboard grab no longer ends the current one, if that is another one. This
+happened when the input method replaced its grab, or when one left that had been told it is `unavailable`.
+
 `DrmSurface::use_vrr(false)` now succeeds as a no-op when using legacy DRM. Attempts to enable VRR
 on legacy DRM still return `UnknownProperty`.
 
