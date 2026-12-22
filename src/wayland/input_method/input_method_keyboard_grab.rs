@@ -162,6 +162,8 @@ impl<D: SeatHandler + 'static> Dispatch2<ZwpInputMethodKeyboardGrabV2, D> for In
         inner.keymap_id = None;
         drop(inner);
         self.keyboard_handle.unset_grab(state);
+        // What the user released in the meantime went to the input method, which can't send it back anymore.
+        self.keyboard_handle.catch_up_after_grab(state);
     }
 
     fn request(

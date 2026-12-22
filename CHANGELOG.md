@@ -349,6 +349,10 @@ the input method sent without a `commit` no longer survives an `activate` either
 `input_method_v2`: destroying a keyboard grab no longer ends the current one, if that is another one. This
 happened when the input method replaced its grab, or when one left that had been told it is `unavailable`.
 
+`input_method_v2`: when a keyboard grab ends, the focused client now hears which keys were released while the
+input method had the keyboard, and of the current modifiers. Previously they stayed pressed for the client,
+since the input method can't send them back without its grab.
+
 `DrmSurface::use_vrr(false)` now succeeds as a no-op when using legacy DRM. Attempts to enable VRR
 on legacy DRM still return `UnknownProperty`.
 

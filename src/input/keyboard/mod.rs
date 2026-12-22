@@ -1085,6 +1085,29 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         }
     }
 
+    /// Tell the focused client what it missed because of a grab that is over now: which keys were
+    /// released, and the current modifiers.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) fn catch_up_after_grab(&self, data: &mut D) {
+        let released: Vec<Keycode> = {
+            let internal = &mut *self.arc.internal.lock().unwrap();
+            let pressed_keys = &internal.pressed_keys;
+            // Nobody will release these anymore, and the next focus must not get them in `enter`.
+            internal
+                .forwarded_pressed_keys
+                .retain(|keycode| pressed_keys.contains(keycode));
+            let delivered_keys = &internal.delivered_pressed_keys;
+            delivered_keys.difference(pressed_keys).copied().collect()
+        };
+
+        let time = InputTime::now();
+        for keycode in released {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.input_forward_bypassing_grab(data, keycode, KeyState::Released, serial, time, false);
+        }
+        self.advertise_modifier_state(data);
+    }
+
     /// Check if this keyboard is currently grabbed with this serial
     pub fn has_grab(&self, serial: Serial) -> bool {
         self.with_grab(|s, _| s == serial).unwrap_or(false)
@@ -1327,8 +1350,9 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
                     inner.forwarded_pressed_keys.insert(keycode);
                 }
                 KeyState::Released => {
+                    // A grab can swallow this, so whether the client hears of it only shows when the
+                    // key gets there, see `KeyboardInnerHandle::input`.
                     inner.forwarded_pressed_keys.remove(&keycode);
-                    inner.delivered_pressed_keys.remove(&keycode);
                 }
             };
 
