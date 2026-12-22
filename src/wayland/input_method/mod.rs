@@ -75,6 +75,7 @@ use crate::{
     wayland::{Dispatch2, GlobalData, GlobalDispatch2},
 };
 
+pub use compositor_text_input::{CompositorTextInput, Preedit, TextInputEdit, set_compositor_text_input};
 pub use input_method_handle::{InputMethodHandle, InputMethodUserData};
 pub use input_method_keyboard_grab::{InputMethodKeyboardGrab, InputMethodKeyboardUserData};
 pub use input_method_popup_surface::InputMethodPopupSurfaceUserData;
@@ -86,6 +87,7 @@ const MANAGER_VERSION: u32 = 1;
 /// The role of the input method popup.
 pub const INPUT_POPUP_SURFACE_ROLE: &str = "zwp_input_popup_surface_v2";
 
+mod compositor_text_input;
 mod input_method_handle;
 mod input_method_keyboard_grab;
 mod input_method_popup_surface;
@@ -94,6 +96,9 @@ pub use input_method_popup_surface::{PopupParent, PopupSurface};
 /// Adds input method popup to compositor state
 pub trait InputMethodHandler {
     /// Add a popup surface to compositor state.
+    ///
+    /// It only has no [parent](PopupSurface::get_parent) when it is for the compositor's own text
+    /// input, see [`set_compositor_text_input`].
     fn new_popup(&mut self, surface: PopupSurface);
 
     /// Dismiss a popup surface from the compositor state.
@@ -104,6 +109,15 @@ pub trait InputMethodHandler {
 
     /// Sets the parent location so the popup surface can be placed correctly
     fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical>;
+
+    /// The input method edited the compositor's own text input, see [`set_compositor_text_input`].
+    ///
+    /// When the input method goes away, this is called with an empty edit, which removes the preedit.
+    fn compositor_text_input_edited(&mut self, _seat: &Seat<Self>, _edit: TextInputEdit)
+    where
+        Self: SeatHandler + Sized,
+    {
+    }
 }
 
 /// Extends [Seat] with input method functionality
@@ -188,7 +202,7 @@ where
 {
     fn request(
         &self,
-        _state: &mut D,
+        state: &mut D,
         _client: &Client,
         _: &ZwpInputMethodManagerV2,
         request: zwp_input_method_manager_v2::Request,
@@ -204,9 +218,12 @@ where
                 user_data.insert_if_missing(InputMethodHandle::default);
                 let handle = user_data.get::<InputMethodHandle>().unwrap();
                 let text_input_handle = user_data.get::<TextInputHandle>().unwrap();
-                text_input_handle.with_focused_text_input(|ti, surface| {
-                    ti.enter(surface);
-                });
+                let compositor_text_input = text_input_handle.compositor_text_input();
+                if compositor_text_input.is_none() {
+                    text_input_handle.with_focused_text_input(|ti, surface| {
+                        ti.enter(surface);
+                    });
+                }
                 let keyboard_handle = seat.get_keyboard().unwrap();
                 let instance = data_init.init(
                     input_method,
@@ -221,6 +238,11 @@ where
                     },
                 );
                 handle.add_instance(&instance);
+                if let Some(text_input) = compositor_text_input {
+                    if handle.is_active_instance(&instance) {
+                        handle.activate_for_compositor(state, &text_input);
+                    }
+                }
             }
             zwp_input_method_manager_v2::Request::Destroy => {
                 // Nothing to do

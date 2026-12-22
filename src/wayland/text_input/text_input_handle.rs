@@ -10,7 +10,11 @@ use wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
 use crate::input::SeatHandler;
 use crate::utils::{Logical, Rectangle};
-use crate::wayland::{Dispatch2, input_method::InputMethodHandle, text_input::TextInputActivation};
+use crate::wayland::{
+    Dispatch2,
+    input_method::{CompositorTextInput, InputMethodHandle},
+    text_input::TextInputActivation,
+};
 
 #[derive(Default, Debug)]
 pub(crate) struct TextInput {
@@ -18,6 +22,8 @@ pub(crate) struct TextInput {
     focus: Option<WlSurface>,
     active_text_input_id: Option<ObjectId>,
     compositor_input_method: bool,
+    /// The compositor's own text input, which takes precedence over the ones of clients.
+    compositor_text_input: Option<CompositorTextInput>,
 }
 
 impl TextInput {
@@ -106,6 +112,10 @@ impl TextInputHandle {
     /// surface.
     pub fn leave(&self) {
         let mut inner = self.inner.lock().unwrap();
+        // They already left when the compositor got its own text input.
+        if inner.compositor_text_input.is_some() {
+            return;
+        }
         // Leaving clears the active text input.
         inner.active_text_input_id = None;
         // NOTE: we implement it in a symmetrical way with `enter`.
@@ -118,6 +128,10 @@ impl TextInputHandle {
     /// surface.
     pub fn enter(&self) {
         let mut inner = self.inner.lock().unwrap();
+        // They enter once the compositor gives its own text input up.
+        if inner.compositor_text_input.is_some() {
+            return;
+        }
         // NOTE: protocol states that if we have multiple text inputs enabled, `enter` must
         // be send for each of them.
         inner.with_focused_client_all_text_inputs(|text_input, focus, _| {
@@ -150,6 +164,22 @@ impl TextInputHandle {
     /// (see [`set_compositor_input_method`](Self::set_compositor_input_method)).
     pub fn compositor_input_method(&self) -> bool {
         self.inner.lock().unwrap().compositor_input_method
+    }
+
+    pub(crate) fn compositor_text_input(&self) -> Option<CompositorTextInput> {
+        self.inner.lock().unwrap().compositor_text_input.clone()
+    }
+
+    pub(crate) fn has_compositor_text_input(&self) -> bool {
+        self.inner.lock().unwrap().compositor_text_input.is_some()
+    }
+
+    pub(crate) fn store_compositor_text_input(&self, text_input: Option<CompositorTextInput>) {
+        self.inner.lock().unwrap().compositor_text_input = text_input;
+    }
+
+    pub(crate) fn has_active_text_input(&self) -> bool {
+        self.inner.lock().unwrap().active_text_input_id.is_some()
     }
 
     /// The `discard_state` is used when the input-method signaled that
@@ -252,6 +282,10 @@ where
         };
 
         let mut guard = self.handle.inner.lock().unwrap();
+        if guard.compositor_text_input.is_some() {
+            debug!("discarding text-input request while the compositor has the active text input");
+            return;
+        }
         let pending_state = match guard.instances.iter_mut().find_map(|instance| {
             if instance.instance == *resource {
                 Some(&mut instance.pending_state)

@@ -24,8 +24,8 @@ use crate::{
 };
 
 use super::{
-    INPUT_POPUP_SURFACE_ROLE, InputMethodHandler, InputMethodKeyboardUserData,
-    InputMethodPopupSurfaceUserData,
+    CompositorTextInput, INPUT_POPUP_SURFACE_ROLE, InputMethodHandler, InputMethodKeyboardUserData,
+    InputMethodPopupSurfaceUserData, Preedit, TextInputEdit,
     input_method_keyboard_grab::InputMethodKeyboardGrab,
     input_method_popup_surface::{PopupHandle, PopupParent, PopupSurface},
 };
@@ -58,7 +58,8 @@ pub(crate) struct Instance {
     pub serial: u32,
     /// What the input method sent since its last `commit`.
     pending: PendingText,
-    /// The surface of the text input that the input method was last activated for.
+    /// The surface of the text input that the input method was last activated for, or `None` if it was
+    /// the compositor's own one.
     surface: Option<ObjectId>,
     /// The serial when the input method was last deactivated.
     deactivated_serial: u32,
@@ -78,12 +79,12 @@ impl Instance {
         self.serial += 1;
     }
 
-    /// Resets the state for a text input on the surface.
-    fn reset(&mut self, surface: &WlSurface) {
+    /// Resets the state for a text input on the surface, or for the compositor's own one.
+    fn reset(&mut self, surface: Option<&WlSurface>) {
         self.pending = PendingText::default();
         // When the same surface has the text input again, late text still belongs there. Clients can do
         // that in the middle of composing, for example when the user clicks into the text.
-        let surface = Some(surface.id());
+        let surface = surface.map(|surface| surface.id());
         if self.surface != surface {
             self.surface = surface;
             self.outdated_serial = self.deactivated_serial;
@@ -231,47 +232,102 @@ impl InputMethodHandle {
 
     /// Activate input method on the given surface.
     pub(crate) fn activate_input_method<D: SeatHandler + 'static>(&self, state: &mut D, surface: &WlSurface) {
+        self.activate(state, Some(surface));
+    }
+
+    /// Activate the input method on the given surface, or on the compositor's own text input.
+    fn activate<D: SeatHandler + 'static>(&self, state: &mut D, surface: Option<&WlSurface>) {
         self.with_input_method(|im| {
             if let Some(instance) = im.instance.as_mut() {
                 instance.object.activate();
                 instance.reset(surface);
                 if let Some(popup) = im.popup_handle.surface.as_mut() {
                     let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
-                    let location = (data.popup_geometry_callback)(state, surface);
+                    let parent = surface.map(|surface| PopupParent {
+                        surface: surface.clone(),
+                        location: (data.popup_geometry_callback)(state, surface),
+                    });
                     // Remove old popup.
                     (data.dismiss_popup)(state, popup.clone());
 
                     // Add a new one with updated parent.
-                    let parent = PopupParent {
-                        surface: surface.clone(),
-                        location,
-                    };
-                    popup.set_parent(Some(parent));
+                    popup.set_parent(parent);
                     (data.new_popup)(state, popup.clone());
                 }
             }
         });
     }
 
-    /// Deactivate the active input method.
+    /// Deactivate the active input method, unless it is active on the compositor's own text input,
+    /// which doesn't depend on what clients do.
     ///
     /// The `done` is always send when deactivating IME.
     pub(crate) fn deactivate_input_method<D: SeatHandler + 'static>(&self, state: &mut D) {
+        self.deactivate(state, false);
+    }
+
+    fn deactivate<D: SeatHandler + 'static>(&self, state: &mut D, for_compositor: bool) {
         self.with_input_method(|im| {
             if let Some(instance) = im.instance.as_mut() {
+                let object = instance.object.clone();
+                let data = object.data::<InputMethodUserData<D>>().unwrap();
+                if data.text_input_handle.has_compositor_text_input() != for_compositor {
+                    return;
+                }
+
                 instance.object.deactivate();
                 instance.done();
                 instance.deactivated_serial = instance.serial;
                 im.keyboard_grab.inner.lock().unwrap().is_current = false;
                 if let Some(popup) = im.popup_handle.surface.as_mut() {
-                    let data = instance.object.data::<InputMethodUserData<D>>().unwrap();
-                    if popup.get_parent().is_some() {
+                    if popup.get_parent().is_some() || for_compositor {
                         (data.dismiss_popup)(state, popup.clone());
                     }
                     popup.set_parent(None);
                 }
             }
         });
+    }
+
+    /// Activate the input method for the compositor's own text input.
+    pub(super) fn activate_for_compositor<D: SeatHandler + 'static>(
+        &self,
+        state: &mut D,
+        text_input: &CompositorTextInput,
+    ) {
+        self.activate(state, None);
+        self.update_for_compositor(state, None, text_input);
+    }
+
+    /// Tell the input method what changed in the compositor's own text input.
+    pub(super) fn update_for_compositor<D: SeatHandler + 'static>(
+        &self,
+        state: &mut D,
+        old: Option<&CompositorTextInput>,
+        new: &CompositorTextInput,
+    ) {
+        self.with_instance(|instance| {
+            if let Some((text, cursor, anchor)) = &new.surrounding_text {
+                if old.is_none_or(|old| old.surrounding_text != new.surrounding_text) {
+                    let object = &instance.object;
+                    object.surrounding_text(text.clone(), *cursor, *anchor);
+                    object.text_change_cause(new.change_cause);
+                }
+            }
+            if old.is_none_or(|old| old.content_type != new.content_type) {
+                let (hint, purpose) = new.content_type;
+                instance.object.content_type(hint, purpose);
+            }
+        });
+        if old.is_none_or(|old| old.cursor_rectangle != new.cursor_rectangle) {
+            self.set_text_input_rectangle(state, new.cursor_rectangle);
+        }
+        self.with_instance(|instance| instance.done());
+    }
+
+    /// Deactivate the input method for the compositor's own text input.
+    pub(super) fn deactivate_for_compositor<D: SeatHandler + 'static>(&self, state: &mut D) {
+        self.deactivate(state, true);
     }
 }
 
@@ -380,6 +436,19 @@ where
                     return;
                 }
 
+                if self.text_input_handle.has_compositor_text_input() {
+                    let seat = self.keyboard_handle.get_seat(state);
+                    let edit = TextInputEdit {
+                        delete_surrounding_text: text.delete_surrounding_text,
+                        commit_string: text.commit_string,
+                        preedit: text
+                            .preedit_string
+                            .map(|(text, begin, end)| Preedit::new(text, begin, end)),
+                    };
+                    state.compositor_text_input_edited(&seat, edit);
+                    return;
+                }
+
                 self.text_input_handle.with_active_text_input(|ti, _surface| {
                     if let Some((before_length, after_length)) = text.delete_surrounding_text {
                         ti.delete_surrounding_text(before_length, after_length);
@@ -402,7 +471,8 @@ where
                     return;
                 }
 
-                let parent = match self.text_input_handle.focus().clone() {
+                let for_compositor = self.text_input_handle.has_compositor_text_input();
+                let parent = match self.text_input_handle.focus().filter(|_| !for_compositor) {
                     Some(parent) => {
                         let location = state.parent_geometry(&parent);
                         Some(PopupParent {
@@ -423,7 +493,7 @@ where
                 let popup_rect = Arc::new(Mutex::new(input_method.popup_handle.rectangle));
                 let popup = PopupSurface::new(instance, surface, popup_rect, parent);
                 input_method.popup_handle.surface = Some(popup.clone());
-                if popup.get_parent().is_some() {
+                if popup.get_parent().is_some() || for_compositor {
                     state.new_popup(popup);
                 }
             }
@@ -476,11 +546,21 @@ where
         }
     }
 
-    fn destroyed(&self, _state: &mut D, _client: ClientId, input_method: &ZwpInputMethodV2) {
+    fn destroyed(&self, state: &mut D, _client: ClientId, input_method: &ZwpInputMethodV2) {
         // Only the active instance leaving frees the seat.
         if self.handle.is_active_instance(input_method) {
             self.handle.inner.lock().unwrap().instance = None;
             self.text_input_handle.leave();
+
+            if self.text_input_handle.has_compositor_text_input() {
+                let popup = self.handle.inner.lock().unwrap().popup_handle.surface.take();
+                if let Some(popup) = popup {
+                    state.dismiss_popup(popup);
+                }
+                // Nobody will finish the text that it was composing.
+                let seat = self.keyboard_handle.get_seat(state);
+                state.compositor_text_input_edited(&seat, TextInputEdit::default());
+            }
         }
     }
 }

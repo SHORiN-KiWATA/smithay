@@ -315,6 +315,11 @@ corresponding `Renderer` method to every enumerated device. `GpuManager::invalid
 additionally drops the buffers cached for copying between a render and a target node, which no
 `Renderer` owns.
 
+`wayland::input_method::set_compositor_text_input` lets the compositor use the input method of a seat for
+text fields that it draws itself. What the input method enters arrives in the new
+`InputMethodHandler::compositor_text_input_edited`, and its popup has no parent in the meantime. Both the
+method and the function are optional.
+
 `InputMethodHandle::is_keyboard_grab_current` tells whether the input method grabbed the keyboard since it was
 last deactivated, for compositors that want to hold keys back until it's ready for them.
 
