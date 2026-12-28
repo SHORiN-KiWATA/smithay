@@ -181,6 +181,7 @@ use super::{
     surface::VrrSupport,
 };
 
+mod async_flip;
 mod elements;
 mod frame_result;
 
@@ -751,12 +752,13 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         surface: &DrmSurface,
         supports_fencing: bool,
         allow_partial_update: bool,
-        event: bool,
+        async_flip: bool,
     ) -> Result<(), crate::backend::drm::error::Error> {
         debug_assert!(!self.planes.iter().any(|(_, state)| state.needs_test));
-        surface.page_flip(
+        surface.page_flip_with_mode(
             self.build_planes(surface, supports_fencing, allow_partial_update),
-            event,
+            true,
+            async_flip,
         )
     }
 
@@ -945,6 +947,7 @@ impl From<&PlaneInfo> for PlaneAssignment {
 
 struct PendingFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>, U> {
     frame: CompositorFrameState<A, F>,
+    asynchronous: bool,
     user_data: U,
 }
 
@@ -994,6 +997,7 @@ enum PreparedFrameKind {
 struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
     frame: CompositorFrameState<A, F>,
     kind: PreparedFrameKind,
+    request_async: bool,
 }
 
 impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
@@ -1036,6 +1040,9 @@ bitflags::bitflags! {
         const ALLOW_CURSOR_PLANE_SCANOUT = 8;
         /// Return `EmptyFrame`, if only the cursor plane would have been updated
         const SKIP_CURSOR_ONLY_UPDATES = 16;
+        /// Request an asynchronous atomic primary plane flip when possible.
+        /// This may cause visible tearing. Modesets and incompatible frames remain synchronized.
+        const ALLOW_TEARING = 32;
         /// Allow to realize the frame by assigning elements on any plane
         const ALLOW_SCANOUT = Self::ALLOW_PRIMARY_PLANE_SCANOUT.bits() | Self::ALLOW_OVERLAY_PLANE_SCANOUT.bits() | Self::ALLOW_CURSOR_PLANE_SCANOUT.bits();
         /// Safe default set of flags
@@ -1070,6 +1077,8 @@ where
 
     current_frame: CompositorFrameState<A, F>,
     pending_frame: Option<PendingFrame<A, F, U>>,
+    supports_async: bool,
+    async_flip: async_flip::AsyncFlip,
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
 
@@ -1253,6 +1262,12 @@ where
                         signaled_fence,
                         current_frame,
                         pending_frame: None,
+                        supports_async: !surface.is_legacy()
+                            && surface
+                                .get_driver_capability(DriverCapability::AtomicASyncPageFlip)
+                                .unwrap_or(0)
+                                != 0,
+                        async_flip: Default::default(),
                         queued_frame: None,
                         next_frame: None,
                         swapchain,
@@ -1435,6 +1450,12 @@ where
             signaled_fence,
             current_frame,
             pending_frame: None,
+            supports_async: !surface.is_legacy()
+                && surface
+                    .get_driver_capability(DriverCapability::AtomicASyncPageFlip)
+                    .unwrap_or(0)
+                    != 0,
+            async_flip: Default::default(),
             queued_frame: None,
             next_frame: None,
             swapchain,
@@ -1690,7 +1711,7 @@ where
         renderer: &mut R,
         elements: &'a [E],
         clear_color: impl Into<Color32F>,
-        frame_flags: FrameFlags,
+        mut frame_flags: FrameFlags,
     ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
     where
         E: RenderElement<R>,
@@ -1703,6 +1724,13 @@ where
             return Err(RenderFrameErrorType::<A, F, R>::PrepareFrame(
                 FrameError::DrmError(DrmError::DeviceInactive),
             ));
+        }
+
+        // Atomic async commits are primary-only. Composite a visible pointer
+        // or overlay into that plane, keeping direct scanout for hidden cursors.
+        if self.supports_async && frame_flags.contains(FrameFlags::ALLOW_TEARING) {
+            frame_flags
+                .remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
         }
 
         // Just reset any next state, this will put
@@ -2398,6 +2426,7 @@ where
         }
 
         let next_frame = PreparedFrame {
+            request_async: frame_flags.contains(FrameFlags::ALLOW_TEARING),
             kind: if allow_partial_update {
                 PreparedFrameKind::Partial
             } else {
@@ -2553,22 +2582,60 @@ where
             prepared_frame
                 .frame
                 .commit(&self.surface, self.supports_fencing, allow_partial_update, true)
+                .map(|()| false)
         } else {
-            prepared_frame
-                .frame
-                .page_flip(&self.surface, self.supports_fencing, allow_partial_update, true)
+            // Atomic async flips may only exchange the framebuffer of the
+            // primary plane. Plane enable/disable or geometry changes first
+            // need a regular flip, including transitions to direct scanout.
+            let primary = self.surface.plane();
+            let eligible = prepared_frame.request_async
+                && self.supports_async
+                && allow_partial_update
+                && prepared_frame.frame.planes.iter().all(|(handle, state)| {
+                    if *handle == primary {
+                        !state.skip
+                            && state.config.is_some()
+                            && self
+                                .current_frame
+                                .plane_state(primary)
+                                .is_some_and(|old| state.is_compatible(old))
+                    } else {
+                        state.skip && state.config.is_none()
+                    }
+                });
+            self.async_flip.submit(eligible, |asynchronous| {
+                let result = prepared_frame.frame.page_flip(
+                    &self.surface,
+                    self.supports_fencing,
+                    allow_partial_update,
+                    asynchronous,
+                );
+                if asynchronous && let Err(err) = &result {
+                    debug!(?err, "Async flip rejected, retrying synchronously");
+                }
+                result
+            })
         };
 
-        let res = self.handle_flip(&prepared_frame, flip);
+        let asynchronous = matches!(flip, Ok(true));
+        let res = self.handle_flip(&prepared_frame, flip.map(|_| ()));
 
         if res.is_ok() {
             self.pending_frame = Some(PendingFrame {
                 frame: prepared_frame.frame,
+                asynchronous,
                 user_data,
             });
         }
 
         res
+    }
+
+    /// True only for an outstanding flip accepted with PAGE_FLIP_ASYNC.
+    pub fn pending_frame_is_async(&self) -> bool {
+        self.pending_frame
+            .as_ref()
+            .is_some_and(|frame| frame.asynchronous)
     }
 
     fn handle_flip(
@@ -2620,7 +2687,10 @@ where
     /// Otherwise the underlying swapchain will run out of buffers eventually.
     #[profiling::function]
     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
-        if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
+        if let Some(PendingFrame {
+            mut frame, user_data, ..
+        }) = self.pending_frame.take()
+        {
             std::mem::swap(&mut frame, &mut self.current_frame);
             if self.queued_frame.is_some() {
                 self.submit()?;
