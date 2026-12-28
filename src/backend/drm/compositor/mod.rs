@@ -1050,6 +1050,24 @@ bitflags::bitflags! {
     }
 }
 
+impl FrameFlags {
+    fn allows_scanout(self) -> bool {
+        // ANY is an alternative to the format-restricted primary flag and
+        // deliberately isn't part of DEFAULT, even with no secondary planes.
+        self.intersects(Self::ALLOW_SCANOUT | Self::ALLOW_PRIMARY_PLANE_SCANOUT_ANY)
+    }
+}
+
+#[test]
+fn tearing_preserves_primary_scanout() {
+    let mut flags = FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY
+        | FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT
+        | FrameFlags::ALLOW_TEARING;
+    flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT | FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
+    assert!(flags.allows_scanout());
+    assert!(!FrameFlags::ALLOW_TEARING.allows_scanout());
+}
+
 /// Composite an output using a combination of planes and rendering
 ///
 /// see the [`module docs`](crate::backend::drm::compositor) for more information
@@ -2454,6 +2472,17 @@ where
         Ok(frame_reference)
     }
 
+    /// Require synchronized presentation of the most recently rendered frame.
+    ///
+    /// Use this before [`Self::queue_frame`] if the render result shows that
+    /// the element requesting tearing is occluded. Already queued or pending
+    /// flips are unaffected.
+    pub fn require_vsync_for_next_frame(&mut self) {
+        if let Some(next) = self.next_frame.as_mut() {
+            next.request_async = false;
+        }
+    }
+
     /// Queues the current frame for scan-out.
     ///
     /// If `render_frame` has not been called prior to this function or returned no damage
@@ -2909,7 +2938,7 @@ where
         E: RenderElement<R>,
     {
         // Check if we have a free plane, otherwise we can exit early
-        if !frame_flags.intersects(FrameFlags::ALLOW_SCANOUT) {
+        if !frame_flags.allows_scanout() {
             trace!(
                 "skipping direct scan-out for element {:?}, no free planes",
                 element.id()
