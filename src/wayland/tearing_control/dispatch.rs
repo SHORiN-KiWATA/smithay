@@ -27,7 +27,6 @@ where
 
 impl<D> Dispatch2<WpTearingControlManagerV1, D> for GlobalData
 where
-    D: Dispatch<WpTearingControlManagerV1, GlobalData>,
     D: Dispatch<WpTearingControlV1, TearingControlUserData>,
     D: 'static,
 {
