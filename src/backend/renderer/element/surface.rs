@@ -378,21 +378,39 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
         let dst_size = self.size(scale);
+
+        // Linear filtering blends the pixels of an enlarged buffer with those next to them. So a
+        // changed one shows up to `reach` further than its own edges.
+        // Note: The filter of the renderer isn't known here. Without one this is a bit too much.
+        let reach = |src: f64, dst: i32| {
+            let src_pixels = src * self.buffer_scale as f64;
+            let reach = 0.5 - 0.5 * src_pixels / dst as f64;
+            reach.max(0.) / self.buffer_scale as f64
+        };
+        let reach = Point::<f64, Logical>::from((
+            reach(self.view.src.size.w, dst_size.w),
+            reach(self.view.src.size.h, dst_size.h),
+        ));
+
         self.damage
             .damage_since(commit)
             .unwrap_or_else(|| DamageSet::from_slice(&[Rectangle::from_size(self.buffer_dimensions)]))
             .iter()
             .filter_map(|rect| {
-                rect.to_f64()
-                    // first bring the damage into logical space
-                    // Note: We use f64 for this as the damage could
-                    // be not dividable by the buffer scale without
-                    // a rest
-                    .to_logical(
-                        self.buffer_scale as f64,
-                        self.buffer_transform,
-                        &self.buffer_dimensions.to_f64(),
-                    )
+                // first bring the damage into logical space
+                // Note: We use f64 for this as the damage could
+                // be not dividable by the buffer scale without
+                // a rest
+                let mut rect = rect.to_f64().to_logical(
+                    self.buffer_scale as f64,
+                    self.buffer_transform,
+                    &self.buffer_dimensions.to_f64(),
+                );
+                // then add what filtering changes around it
+                rect.loc -= reach;
+                rect.size += reach.to_size().upscale(2.);
+
+                rect
                     // then crop by the surface view (viewporter for example could define a src rect)
                     .intersection(self.view.src)
                     // move and scale the cropped rect (viewporter could define a dst size)
@@ -470,5 +488,247 @@ where
             ),
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
+    }
+}
+
+#[cfg(all(test, feature = "renderer_test"))]
+mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use wayland_server::{
+        Client, DataInit, Dispatch, Display, DisplayHandle, Resource,
+        protocol::wl_buffer::{self, WlBuffer},
+    };
+
+    use super::*;
+    use crate::backend::renderer::{test::DummyRenderer, utils::DamageBag};
+
+    struct State;
+
+    impl Dispatch<WlBuffer, ()> for State {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &WlBuffer,
+            _request: wl_buffer::Request,
+            _data: &(),
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    const TRANSFORMS: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    /// The parts of a surface that its damage depends on.
+    #[derive(Debug, Clone, Copy)]
+    struct Surface {
+        buffer_scale: i32,
+        transform: Transform,
+        /// Size of the buffer after the transform and scale.
+        size: (i32, i32),
+        src: Option<(f64, f64, f64, f64)>,
+        dst: Option<(i32, i32)>,
+        location: (f64, f64),
+        scale: f64,
+    }
+
+    impl Surface {
+        fn new(size: (i32, i32), scale: f64) -> Self {
+            Self {
+                buffer_scale: 1,
+                transform: Transform::Normal,
+                size,
+                src: None,
+                dst: None,
+                location: (0., 0.),
+                scale,
+            }
+        }
+
+        /// Returns an element with this damage since the first commit.
+        fn element(
+            &self,
+            buffer: &Buffer,
+            damage: Rectangle<i32, BufferCoords>,
+        ) -> (WaylandSurfaceRenderElement<DummyRenderer>, CommitCounter) {
+            let size = Size::<i32, Logical>::from(self.size);
+            let mut bag = DamageBag::default();
+            let first = bag.current_commit();
+            bag.add([damage]);
+
+            let src = self
+                .src
+                .map_or(Rectangle::from_size(size.to_f64()), |(x, y, w, h)| {
+                    Rectangle::new((x, y).into(), (w, h).into())
+                });
+            let elem = WaylandSurfaceRenderElement {
+                id: Id::new(),
+                location: self.location.into(),
+                alpha: 1.,
+                kind: Kind::Unspecified,
+                view: SurfaceView {
+                    src,
+                    dst: self.dst.map_or(size, Size::from),
+                    offset: Point::default(),
+                },
+                buffer: buffer.clone(),
+                buffer_scale: self.buffer_scale,
+                buffer_transform: self.transform,
+                buffer_dimensions: size.to_buffer(self.buffer_scale, self.transform),
+                damage: bag.snapshot(),
+                opaque_regions: OpaqueRegions::default(),
+                texture: WaylandSurfaceTexture::SolidColor(Color32F::BLACK),
+            };
+            (elem, first)
+        }
+    }
+
+    fn with_buffer(f: impl FnOnce(&Buffer)) {
+        let display = Display::<State>::new().unwrap();
+        let mut dh = display.handle();
+        let (_other_end, stream) = UnixStream::pair().unwrap();
+        let client = dh.insert_client(stream, Arc::new(())).unwrap();
+        let buffer = client
+            .create_resource::<WlBuffer, _, State>(&dh, WlBuffer::interface().version, ())
+            .unwrap();
+        f(&Buffer::with_implicit(buffer));
+    }
+
+    /// Checks the damage of a change against the pixels that linear filtering takes from it.
+    fn check(buffer: &Buffer, surface: Surface, change: Rectangle<i32, BufferCoords>) {
+        let (elem, first) = surface.element(buffer, change);
+        let dst = elem.size(surface.scale);
+        let damage = elem.damage_since(surface.scale.into(), Some(first));
+
+        let view = elem.view;
+        let change = change.to_f64();
+        // How much the changed pixels add to the color at this position, along one axis.
+        let share = |pos: f64, start: f64, size: f64| {
+            let pos = pos - 0.5;
+            let first = pos.floor();
+            let is_changed = |pixel: f64| f64::from(pixel >= start && pixel < start + size);
+            is_changed(first) * (1. - (pos - first)) + is_changed(first + 1.) * (pos - first)
+        };
+        for y in 0..dst.h {
+            for x in 0..dst.w {
+                let pos = Point::<f64, Logical>::from((
+                    view.src.loc.x + (x as f64 + 0.5) / dst.w as f64 * view.src.size.w,
+                    view.src.loc.y + (y as f64 + 0.5) / dst.h as f64 * view.src.size.h,
+                ));
+                let pos = pos.to_buffer(
+                    surface.buffer_scale as f64,
+                    surface.transform,
+                    &elem.buffer_size().to_f64(),
+                );
+                let share =
+                    share(pos.x, change.loc.x, change.size.w) * share(pos.y, change.loc.y, change.size.h);
+                assert!(
+                    share < 1. / 255. || damage.iter().any(|rect| rect.contains((x, y))),
+                    "({x}, {y}) of {dst:?} isn't in {damage:?} for {change:?}, {surface:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn damage_covers_filtered_pixels() {
+        let views = [
+            (None, None),
+            // Enlarged, made smaller, and one of each.
+            (None, Some((31, 23))),
+            (None, Some((9, 7))),
+            (None, Some((31, 7))),
+            // Only a part of the buffer, which filtering looks beyond.
+            (Some((3., 2., 11., 9.)), Some((11, 9))),
+            (Some((3., 2., 11., 9.)), Some((25, 20))),
+            (Some((2.5, 1.25, 7.5, 8.5)), Some((10, 5))),
+        ];
+        with_buffer(|buffer| {
+            for buffer_scale in [1, 2] {
+                for transform in TRANSFORMS {
+                    for (src, dst) in views {
+                        for location in [(0., 0.), (10.4, 7.7)] {
+                            for scale in [1., 1.3, 1.5, 2., 2.75] {
+                                let surface = Surface {
+                                    buffer_scale,
+                                    transform,
+                                    src,
+                                    dst,
+                                    location,
+                                    ..Surface::new((20, 14), scale)
+                                };
+                                let size = Size::<i32, Logical>::from(surface.size)
+                                    .to_buffer(buffer_scale, transform);
+                                let changes = [
+                                    // Next to every edge, and away from them.
+                                    (0, 0, 1, 1),
+                                    (size.w - 2, size.h - 1, 2, 1),
+                                    (5, 6, 4, 3),
+                                    (7, 0, 1, size.h),
+                                    (0, 3, size.w, 1),
+                                    (0, 0, size.w, size.h),
+                                ];
+                                for (x, y, w, h) in changes {
+                                    let change = Rectangle::new((x, y).into(), (w, h).into());
+                                    check(buffer, surface, change);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn damage_only_grows_when_enlarged() {
+        with_buffer(|buffer| {
+            let damage = |surface: Surface, (x, y, w, h)| {
+                let change = Rectangle::new((x, y).into(), (w, h).into());
+                let (elem, first) = surface.element(buffer, change);
+                let damage = elem.damage_since(surface.scale.into(), Some(first));
+                assert_eq!(damage.len(), 1);
+                let rect = damage[0];
+                (rect.loc.x, rect.loc.y, rect.size.w, rect.size.h)
+            };
+
+            let same = Surface::new((100, 100), 1.);
+            assert_eq!(damage(same, (10, 20, 30, 40)), (10, 20, 30, 40));
+
+            // As many pixels as on the output.
+            let fractional = Surface {
+                src: Some((0., 0., 390., 390.)),
+                dst: Some((300, 300)),
+                ..Surface::new((390, 390), 1.3)
+            };
+            assert_eq!(damage(fractional, (130, 130, 13, 13)), (130, 130, 13, 13));
+
+            // Twice the pixels, which is more than the output has.
+            let smaller = Surface {
+                buffer_scale: 2,
+                ..Surface::new((100, 100), 1.5)
+            };
+            assert_eq!(damage(smaller, (20, 40, 40, 40)), (15, 30, 30, 30));
+
+            // Only along the axis that is enlarged.
+            let wide = Surface {
+                dst: Some((200, 100)),
+                ..Surface::new((100, 100), 1.)
+            };
+            assert_eq!(damage(wide, (10, 20, 30, 40)), (19, 20, 62, 40));
+            // Not beyond the surface.
+            assert_eq!(damage(wide, (0, 0, 100, 100)), (0, 0, 200, 100));
+        });
     }
 }
