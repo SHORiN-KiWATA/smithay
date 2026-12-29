@@ -1622,7 +1622,9 @@ impl<N: Coordinate> Rectangle<N, Logical> {
     /// [`Transform::transform_rect_in`], and with it [`Rectangle::to_buffer`], turns clockwise.
     /// So those give another result for the transformations by 90 and 270 degrees, flipped or not.
     ///
-    /// The opposite of this is [`Rectangle::buffer_to_surface`].
+    /// The opposite of this is [`Rectangle::buffer_to_surface`]. With different scales for x and y,
+    /// that isn't so for the transformations by 90 and 270 degrees, as this one scales along the axes
+    /// of the buffer, and the other one along those of the surface.
     #[inline]
     #[must_use = "this returns the result of the operation, without modifying the original"]
     pub fn surface_to_buffer(
@@ -1668,8 +1670,8 @@ impl<N: Coordinate> Rectangle<N, Buffer> {
     /// and [`Element::transform`](crate::backend::renderer::element::Element::transform).
     /// `buffer_size` is the size of the whole buffer.
     ///
-    /// This is the opposite of [`Rectangle::surface_to_buffer`], see there for how it differs from
-    /// [`Rectangle::to_logical`].
+    /// This is the opposite of [`Rectangle::surface_to_buffer`] if x and y have the same scale, see
+    /// there for the details and for how it differs from [`Rectangle::to_logical`].
     #[inline]
     #[must_use = "this returns the result of the operation, without modifying the original"]
     pub fn buffer_to_surface(
