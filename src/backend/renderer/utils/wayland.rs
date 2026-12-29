@@ -50,6 +50,16 @@ pub struct RendererSurfaceState {
     pub(crate) opaque_regions: Vec<Rectangle<i32, Logical>>,
 }
 
+/// Everything that decides which pixel of the buffer is shown where on the surface
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BufferLayout {
+    dimensions: Size<i32, BufferCoord>,
+    scale: i32,
+    transform: Transform,
+    src: Rectangle<f64, Logical>,
+    dst: Size<i32, Logical>,
+}
+
 /// SAFETY: Only thing unsafe here is the `Box<dyn Any>`, which are the textures.
 /// Those are guarded by our Renderers handling thread-safety and the `ContextId`.
 /// Theoretically a renderer could be thread-safe, but its texture type isn't, but that is **very** theoretical.
@@ -151,6 +161,7 @@ impl RendererSurfaceState {
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
         let attrs = guard.current();
 
+        let previous_layout = self.buffer_layout();
         let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
         match attrs.buffer.take() {
             Some(BufferAssignment::NewBuffer(buffer)) => {
@@ -194,6 +205,14 @@ impl RendererSurfaceState {
         let surface_size = buffer_dimensions.to_logical(self.buffer_scale, self.buffer_transform);
         let surface_view = SurfaceView::from_states(states, surface_size, attrs.client_scale);
         let surface_view_changed = self.surface_view.replace(surface_view) != Some(surface_view);
+
+        // The damage so far is in the coordinates of the previous buffers. Once another part of the
+        // buffer is shown, or in another way, it says nothing about what changed on the surface.
+        // Note: This has to be before adding the damage of this commit. Whoever has seen an older
+        // commit gets the whole buffer, including that damage.
+        if previous_layout.is_some() && previous_layout != self.buffer_layout() {
+            self.damage.reset();
+        }
 
         // if we received a new buffer also process the attached damage
         if new_buffer {
@@ -343,6 +362,17 @@ impl RendererSurfaceState {
     /// Gets the [`SurfaceView`] of this surface
     pub fn view(&self) -> Option<SurfaceView> {
         self.surface_view
+    }
+
+    fn buffer_layout(&self) -> Option<BufferLayout> {
+        let view = self.surface_view?;
+        Some(BufferLayout {
+            dimensions: self.buffer_dimensions?,
+            scale: self.buffer_scale,
+            transform: self.buffer_transform,
+            src: view.src,
+            dst: view.dst,
+        })
     }
 
     fn reset(&mut self) {
@@ -683,4 +713,232 @@ where
     }
 
     Ok(Some(render_damage))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixStream;
+
+    use wayland_server::{
+        Client, DataInit, Dispatch, Display, DisplayHandle, Resource,
+        protocol::{wl_buffer, wl_output},
+    };
+
+    use super::*;
+    use crate::{
+        backend::allocator::{
+            Fourcc, Modifier,
+            dmabuf::{Dmabuf, DmabufFlags},
+        },
+        wayland::compositor::MultiCache,
+    };
+
+    struct State;
+
+    impl Dispatch<WlBuffer, Dmabuf> for State {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &WlBuffer,
+            _request: wl_buffer::Request,
+            _data: &Dmabuf,
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct Layout {
+        size: (i32, i32),
+        scale: i32,
+        transform: wl_output::Transform,
+        src: Option<(f64, f64, f64, f64)>,
+        dst: Option<(i32, i32)>,
+        /// Position in the parent surface.
+        location: (i32, i32),
+    }
+
+    const LAYOUT: Layout = Layout {
+        size: (40, 40),
+        scale: 1,
+        transform: wl_output::Transform::Normal,
+        src: None,
+        dst: None,
+        location: (0, 0),
+    };
+
+    /// A surface without a client that commits to it.
+    struct Surface {
+        states: SurfaceData,
+        renderer_state: RendererSurfaceState,
+        display: Display<State>,
+        client: Client,
+        _other_end: UnixStream,
+    }
+
+    impl Surface {
+        fn new() -> Self {
+            let display = Display::<State>::new().unwrap();
+            let (_other_end, stream) = UnixStream::pair().unwrap();
+            let client = display.handle().insert_client(stream, Arc::new(())).unwrap();
+            Self {
+                states: SurfaceData {
+                    role: Some(SUBSURFACE_ROLE),
+                    data_map: Default::default(),
+                    cached_state: MultiCache::new(),
+                },
+                renderer_state: RendererSurfaceState::default(),
+                display,
+                client,
+                _other_end,
+            }
+        }
+
+        /// Commits a new buffer, and returns the commit that renderers see.
+        fn commit(&mut self, layout: Layout, damage: Option<Rectangle<i32, BufferCoord>>) -> CommitCounter {
+            let fd = std::fs::File::open("/dev/null").unwrap();
+            let mut dmabuf = Dmabuf::builder(
+                layout.size,
+                Fourcc::Argb8888,
+                Modifier::Linear,
+                DmabufFlags::empty(),
+            );
+            dmabuf.add_plane(std::os::fd::OwnedFd::from(fd), 0, layout.size.0 as u32 * 4);
+            let version = WlBuffer::interface().version;
+            let buffer = self
+                .client
+                .create_resource::<WlBuffer, _, State>(
+                    &self.display.handle(),
+                    version,
+                    dmabuf.build().unwrap(),
+                )
+                .unwrap();
+
+            let cache = &self.states.cached_state;
+            let mut guard = cache.get::<SurfaceAttributes>();
+            let attrs = guard.current();
+            attrs.buffer = Some(BufferAssignment::NewBuffer(buffer));
+            attrs.buffer_scale = layout.scale;
+            attrs.buffer_transform = layout.transform;
+            attrs.damage.extend(damage.map(Damage::Buffer));
+            drop(guard);
+            self.set_view(layout);
+            self.update()
+        }
+
+        /// Applies only the part of the layout that doesn't need a new buffer.
+        fn set_view(&self, layout: Layout) {
+            let cache = &self.states.cached_state;
+            let mut viewport = cache.get::<viewporter::ViewportCachedState>();
+            let viewport = viewport.current();
+            viewport.src = layout
+                .src
+                .map(|(x, y, w, h)| Rectangle::new((x, y).into(), (w, h).into()));
+            viewport.dst = layout.dst.map(Size::from);
+            cache.get::<SubsurfaceCachedState>().current().location = layout.location.into();
+        }
+
+        fn update(&mut self) -> CommitCounter {
+            self.renderer_state.update_buffer(&self.states);
+            self.renderer_state.current_commit()
+        }
+
+        fn damage_since(&self, commit: CommitCounter) -> Vec<Rectangle<i32, BufferCoord>> {
+            self.renderer_state.damage_since(Some(commit)).to_vec()
+        }
+    }
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, BufferCoord> {
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
+    /// Everything that decides which pixel of the buffer is shown where.
+    fn other_layouts() -> impl Iterator<Item = Layout> {
+        use wl_output::Transform::*;
+
+        let transforms = [_90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270];
+        let transforms = transforms.map(|transform| Layout { transform, ..LAYOUT });
+        let others = [
+            Layout {
+                size: (30, 50),
+                ..LAYOUT
+            },
+            Layout { scale: 2, ..LAYOUT },
+            Layout {
+                src: Some((5., 0., 20., 20.)),
+                ..LAYOUT
+            },
+            Layout {
+                dst: Some((60, 40)),
+                ..LAYOUT
+            },
+        ];
+        transforms.into_iter().chain(others)
+    }
+
+    #[test]
+    fn damage_of_another_buffer_layout_is_forgotten() {
+        let [first, second, third, fourth] =
+            [(1, 2, 3, 4), (10, 2, 5, 5), (2, 20, 6, 1), (7, 8, 2, 2)].map(|(x, y, w, h)| rect(x, y, w, h));
+        let whole = [rect(0, 0, 40, 40)];
+
+        for other in other_layouts() {
+            // Without damage, the change of the layout remains one.
+            for (second, third) in [(Some(second), Some(third)), (None, None)] {
+                let mut surface = Surface::new();
+                let a = surface.commit(LAYOUT, Some(first));
+                let b = surface.commit(other, second);
+                let size = Size::from(other.size);
+                assert_eq!(surface.damage_since(a), [Rectangle::from_size(size)], "{other:?}");
+                let c = surface.commit(LAYOUT, third);
+                assert_eq!(surface.damage_since(a), whole, "{other:?}");
+                assert_eq!(surface.damage_since(b), whole, "{other:?}");
+                assert_eq!(surface.damage_since(c), [], "{other:?}");
+
+                // From then on it's collected again.
+                let d = surface.commit(LAYOUT, Some(fourth));
+                assert_eq!(surface.damage_since(a), whole, "{other:?}");
+                assert_eq!(surface.damage_since(b), whole, "{other:?}");
+                assert_eq!(surface.damage_since(c), [fourth], "{other:?}");
+                assert_eq!(surface.damage_since(d), [], "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn damage_is_forgotten_when_only_the_view_changes() {
+        let mut surface = Surface::new();
+        let a = surface.commit(LAYOUT, Some(rect(1, 2, 3, 4)));
+        surface.set_view(Layout {
+            src: Some((5., 0., 20., 20.)),
+            ..LAYOUT
+        });
+        surface.update();
+        surface.set_view(LAYOUT);
+        surface.update();
+        assert_eq!(surface.damage_since(a), [rect(0, 0, 40, 40)]);
+    }
+
+    #[test]
+    fn damage_is_kept_while_the_buffer_layout_stays() {
+        let changes = [(1, 2, 3, 4), (10, 2, 5, 5), (2, 20, 6, 1)].map(|(x, y, w, h)| rect(x, y, w, h));
+        for layout in other_layouts().chain([LAYOUT]) {
+            let mut surface = Surface::new();
+            let a = surface.commit(layout, Some(changes[0]));
+            let b = surface.commit(layout, Some(changes[1]));
+            // Moving a subsurface changes nothing about its buffer.
+            let moved = Layout {
+                location: (7, 9),
+                ..layout
+            };
+            surface.commit(moved, Some(changes[2]));
+            assert_eq!(surface.damage_since(a), [changes[2], changes[1]], "{layout:?}");
+            assert_eq!(surface.damage_since(b), [changes[2]], "{layout:?}");
+
+            // Neither does a commit without a buffer.
+            let c = surface.renderer_state.current_commit();
+            assert_eq!(surface.update(), c);
+        }
+    }
 }

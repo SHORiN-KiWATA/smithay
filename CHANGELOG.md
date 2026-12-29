@@ -407,6 +407,9 @@ fails (e.g. with `ENOMEM`). The cursor plane is skipped for that frame instead.
 `DrmCompositor` no longer assigns elements to planes that would have to mirror them, but renders them.
 Previously, drivers that support reflections showed some of these mirrored.
 
+`RendererSurfaceState` no longer keeps the damage of previous buffers when the size, scale, transform
+or viewport changes. Previously, it was applied to the wrong part of the surface.
+
 ## 0.7.0
 
 ### Breaking changes
