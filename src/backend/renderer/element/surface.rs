@@ -365,7 +365,7 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     }
 
     fn src(&self) -> Rectangle<f64, BufferCoords> {
-        self.view.src.to_buffer(
+        self.view.src.surface_to_buffer(
             self.buffer_scale as f64,
             self.buffer_transform,
             &self.buffer_size().to_f64(),
@@ -401,7 +401,7 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
                 // Note: We use f64 for this as the damage could
                 // be not dividable by the buffer scale without
                 // a rest
-                let mut rect = rect.to_f64().to_logical(
+                let mut rect = rect.to_f64().buffer_to_surface(
                     self.buffer_scale as f64,
                     self.buffer_transform,
                     &self.buffer_dimensions.to_f64(),
@@ -502,7 +502,13 @@ mod tests {
     };
 
     use super::*;
-    use crate::backend::renderer::{test::DummyRenderer, utils::DamageBag};
+    use crate::backend::renderer::{
+        element::buffer_transform_tests::{
+            TRANSFORMS, assert_crops, assert_same_damage, drawn_from, to_buffer,
+        },
+        test::DummyRenderer,
+        utils::DamageBag,
+    };
 
     struct State;
 
@@ -518,17 +524,6 @@ mod tests {
         ) {
         }
     }
-
-    const TRANSFORMS: [Transform; 8] = [
-        Transform::Normal,
-        Transform::_90,
-        Transform::_180,
-        Transform::_270,
-        Transform::Flipped,
-        Transform::Flipped90,
-        Transform::Flipped180,
-        Transform::Flipped270,
-    ];
 
     /// The parts of a surface that its damage depends on.
     #[derive(Debug, Clone, Copy)]
@@ -626,11 +621,8 @@ mod tests {
                     view.src.loc.x + (x as f64 + 0.5) / dst.w as f64 * view.src.size.w,
                     view.src.loc.y + (y as f64 + 0.5) / dst.h as f64 * view.src.size.h,
                 ));
-                let pos = pos.to_buffer(
-                    surface.buffer_scale as f64,
-                    surface.transform,
-                    &elem.buffer_size().to_f64(),
-                );
+                let pos = to_buffer(pos, elem.buffer_size().to_f64(), surface.transform)
+                    .upscale(surface.buffer_scale as f64);
                 let share =
                     share(pos.x, change.loc.x, change.size.w) * share(pos.y, change.loc.y, change.size.h);
                 assert!(
@@ -685,6 +677,64 @@ mod tests {
                                 }
                             }
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn turned_buffers_show_the_same_part() {
+        let views = [
+            (None, None),
+            (Some((3., 2., 11., 9.)), Some((11, 9))),
+            (Some((2.5, 1.25, 7.5, 8.5)), Some((31, 5))),
+        ];
+        with_buffer(|buffer| {
+            for buffer_scale in [1, 2] {
+                for transform in TRANSFORMS {
+                    for (src, dst) in views {
+                        let surface = Surface {
+                            buffer_scale,
+                            transform,
+                            src,
+                            dst,
+                            ..Surface::new((20, 14), 1.3)
+                        };
+                        let damage = Rectangle::from_size((1, 1).into());
+                        let (elem, _) = surface.element(buffer, damage);
+                        let view = elem.view.src;
+                        for (x, y) in [(0., 0.), (1., 1.), (0.2, 0.7)] {
+                            let pos = Point::from((view.size.w * x, view.size.h * y)) + view.loc;
+                            let expected = to_buffer(pos, (20., 14.).into(), transform);
+                            let drawn = drawn_from(&elem, (x, y));
+                            let diff = drawn - expected.upscale(buffer_scale as f64);
+                            assert!(diff.x.abs() + diff.y.abs() < 1e-6, "{drawn:?}, {surface:?}");
+                        }
+                        assert_crops(|| surface.element(buffer, damage).0, 1.3);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn turned_buffers_have_the_same_damage() {
+        with_buffer(|buffer| {
+            for buffer_scale in [1, 2] {
+                for src in [None, Some((3., 2., 11., 9.))] {
+                    for scale in [1., 1.3] {
+                        assert_same_damage((20, 14).into(), buffer_scale, |transform, change| {
+                            let surface = Surface {
+                                buffer_scale,
+                                transform,
+                                src,
+                                dst: src.map(|_| (11, 9)),
+                                ..Surface::new((20, 14), scale)
+                            };
+                            let (elem, first) = surface.element(buffer, change);
+                            elem.damage_since(scale.into(), Some(first))
+                        });
                     }
                 }
             }

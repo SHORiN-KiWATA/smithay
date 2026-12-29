@@ -211,6 +211,9 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
 
 - ExtBackgroundEffect protocol is now available in `smithay::wayland::background_effect` module.
 
+- `Rectangle::surface_to_buffer` and `Rectangle::buffer_to_surface` convert between a surface and
+  its buffer, for buffers with any transform.
+
 `crate::input::dnd` was introduced to enable implementation of Drag&Drop operations on custom types.
 Internally the same types and traits are used to implement `wayland::data_device` dnd-operations and XDND
 operations (see below).

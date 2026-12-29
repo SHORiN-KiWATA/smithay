@@ -1584,6 +1584,9 @@ impl<N: Coordinate> Rectangle<N, Logical> {
     }
 
     /// Convert this logical rectangle to buffer coordinate space according to given scale factor
+    ///
+    /// Note: This applies `transformation` as [`Transform::transform_rect_in`] does. To find
+    /// a part of a surface in its buffer, use [`Rectangle::surface_to_buffer`].
     #[inline]
     #[must_use = "this returns the result of the operation, without modifying the original"]
     pub fn to_buffer(
@@ -1606,6 +1609,29 @@ impl<N: Coordinate> Rectangle<N, Logical> {
                 _kind: std::marker::PhantomData,
             },
         }
+    }
+
+    /// Convert this part of a surface to the part of the buffer that is shown there
+    ///
+    /// `buffer_transform` is the transform of the buffer, as in `wl_surface.set_buffer_transform`
+    /// and [`Element::transform`](crate::backend::renderer::element::Element::transform).
+    /// `surface_size` is the size of the whole buffer in the coordinate space of the surface,
+    /// before cropping or scaling it with a viewport.
+    ///
+    /// The contents of the buffer are turned counter-clockwise, while
+    /// [`Transform::transform_rect_in`], and with it [`Rectangle::to_buffer`], turns clockwise.
+    /// So those give another result for the transformations by 90 and 270 degrees, flipped or not.
+    ///
+    /// The opposite of this is [`Rectangle::buffer_to_surface`].
+    #[inline]
+    #[must_use = "this returns the result of the operation, without modifying the original"]
+    pub fn surface_to_buffer(
+        self,
+        scale: impl Into<Scale<N>>,
+        buffer_transform: Transform,
+        surface_size: &Size<N, Logical>,
+    ) -> Rectangle<N, Buffer> {
+        self.to_buffer(scale, buffer_transform.invert(), surface_size)
     }
 }
 
@@ -1636,7 +1662,36 @@ impl<N: Coordinate> Rectangle<N, Physical> {
 }
 
 impl<N: Coordinate> Rectangle<N, Buffer> {
+    /// Convert this part of a buffer to the part of the surface that shows it
+    ///
+    /// `buffer_transform` is the transform of the buffer, as in `wl_surface.set_buffer_transform`
+    /// and [`Element::transform`](crate::backend::renderer::element::Element::transform).
+    /// `buffer_size` is the size of the whole buffer.
+    ///
+    /// This is the opposite of [`Rectangle::surface_to_buffer`], see there for how it differs from
+    /// [`Rectangle::to_logical`].
+    #[inline]
+    #[must_use = "this returns the result of the operation, without modifying the original"]
+    pub fn buffer_to_surface(
+        self,
+        scale: impl Into<Scale<N>>,
+        buffer_transform: Transform,
+        buffer_size: &Size<N, Buffer>,
+    ) -> Rectangle<N, Logical> {
+        // Turning back needs the opposite angle, but every flipped transformation is its own
+        // opposite, whatever the angle.
+        let transform = if buffer_transform.flipped() {
+            buffer_transform
+        } else {
+            buffer_transform.invert()
+        };
+        self.to_logical(scale, transform, buffer_size)
+    }
+
     /// Convert this physical rectangle to logical coordinate space according to given scale factor
+    ///
+    /// Note: This applies the inverted `transformation` as [`Transform::transform_rect_in`] does. To
+    /// find a part of a buffer on the surface that shows it, use [`Rectangle::buffer_to_surface`].
     #[inline]
     #[must_use = "this returns the result of the operation, without modifying the original"]
     pub fn to_logical(
@@ -2023,7 +2078,7 @@ impl From<Transform> for WlTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::{Logical, Rectangle, Size, Transform};
+    use super::{Buffer, Logical, Rectangle, Size, Transform};
 
     #[test]
     fn transform_rect_ident() {
@@ -2116,6 +2171,61 @@ mod tests {
             Rectangle::new((20, 10).into(), (40, 30).into()),
             transform.transform_rect_in(rect, &size)
         )
+    }
+
+    const TRANSFORMS: [Transform; 8] = [
+        Transform::Normal,
+        Transform::_90,
+        Transform::_180,
+        Transform::_270,
+        Transform::Flipped,
+        Transform::Flipped90,
+        Transform::Flipped180,
+        Transform::Flipped270,
+    ];
+
+    #[test]
+    fn surface_to_buffer_and_back() {
+        let size = Size::<i32, Logical>::from((70, 90));
+        let rect = Rectangle::<i32, Logical>::new((10, 20).into(), (30, 45).into());
+        // By the protocol, the contents are flipped first, and then turned counter-clockwise.
+        let expected = [
+            (10, 20, 30, 45),
+            (20, 30, 45, 30),
+            (30, 25, 30, 45),
+            (25, 10, 45, 30),
+            (30, 20, 30, 45),
+            (20, 10, 45, 30),
+            (10, 25, 30, 45),
+            (25, 30, 45, 30),
+        ];
+        for (transform, (x, y, w, h)) in TRANSFORMS.into_iter().zip(expected) {
+            let buffer = Rectangle::<i32, Buffer>::new((x, y).into(), (w, h).into());
+            for scale in [1, 2] {
+                let buffer = buffer.upscale(scale);
+                assert_eq!(rect.surface_to_buffer(scale, transform, &size), buffer);
+                let buffer_size = size.to_buffer(scale, transform);
+                assert_eq!(buffer.buffer_to_surface(scale, transform, &buffer_size), rect);
+            }
+        }
+    }
+
+    #[test]
+    fn surface_to_buffer_only_differs_for_quarter_turns() {
+        let size = Size::<i32, Logical>::from((70, 90));
+        let rect = Rectangle::<i32, Logical>::new((10, 20).into(), (30, 45).into());
+        for transform in TRANSFORMS {
+            let is_turned = transform.degrees() % 180 != 0;
+            let buffer = rect.surface_to_buffer(2, transform, &size);
+            assert_eq!(buffer != rect.to_buffer(2, transform, &size), is_turned);
+            if !is_turned {
+                let size = size.to_buffer(2, transform);
+                assert_eq!(
+                    buffer.buffer_to_surface(2, transform, &size),
+                    buffer.to_logical(2, transform, &size)
+                );
+            }
+        }
     }
 
     #[test]

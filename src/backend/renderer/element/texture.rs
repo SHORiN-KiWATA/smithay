@@ -511,7 +511,7 @@ impl<T: Texture> TextureRenderElement<T> {
         let opaque_regions = opaque_regions.map(|regions| {
             regions
                 .into_iter()
-                .map(|region| region.to_logical(scale, transform, &texture.size()))
+                .map(|region| region.buffer_to_surface(scale, transform, &texture.size()))
                 .collect::<Vec<_>>()
         });
         TextureRenderElement {
@@ -623,7 +623,7 @@ where
     fn src(&self) -> Rectangle<f64, Buffer> {
         let size = self.logical_size();
         self.src()
-            .to_buffer(self.scale as f64, self.transform, &size.to_f64())
+            .surface_to_buffer(self.scale as f64, self.transform, &size.to_f64())
     }
 
     fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
@@ -635,7 +635,7 @@ where
             .into_iter()
             .filter_map(|rect| {
                 rect.to_f64()
-                    .to_logical(self.scale as f64, self.transform, &texture_size.to_f64())
+                    .buffer_to_surface(self.scale as f64, self.transform, &texture_size.to_f64())
                     .intersection(src)
                     .map(|rect| self.rect_to_global(rect).to_i32_up::<i32>())
                     .map(|rect| {

@@ -527,8 +527,9 @@ impl<R: Renderer> MemoryRenderBufferRenderElement<R> {
     }
 
     fn scale(&self) -> Scale<f64> {
-        let src = self.src();
-        Scale::from((self.size.w as f64 / src.size.w, self.size.h as f64 / src.size.h))
+        // The sides are swapped in the buffer when it's turned by 90 or 270 degrees.
+        let src_size = self.buffer_transform.transform_size(self.src().size);
+        Scale::from((self.size.w as f64 / src_size.w, self.size.h as f64 / src_size.h))
     }
 }
 
@@ -546,7 +547,7 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
     }
 
     fn src(&self) -> Rectangle<f64, Buffer> {
-        self.src.to_buffer(
+        self.src.surface_to_buffer(
             self.buffer_scale as f64,
             self.buffer_transform,
             &self.size.to_f64(),
@@ -568,7 +569,7 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
                     .into_iter()
                     .filter_map(|rect| {
                         rect.to_f64()
-                            .to_logical(
+                            .buffer_to_surface(
                                 self.buffer_scale as f64,
                                 self.buffer_transform,
                                 &self.buffer.size.to_f64(),
@@ -601,7 +602,7 @@ impl<R: Renderer> Element for MemoryRenderBufferRenderElement<R> {
             .iter()
             .filter_map(|rect| {
                 rect.to_f64()
-                    .to_logical(
+                    .buffer_to_surface(
                         self.buffer_scale as f64,
                         self.buffer_transform,
                         &self.buffer.size.to_f64(),

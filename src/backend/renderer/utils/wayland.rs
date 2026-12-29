@@ -200,7 +200,7 @@ impl RendererSurfaceState {
             let buffer_damage = attrs.damage.drain(..).flat_map(|dmg| {
                 match dmg {
                     Damage::Buffer(rect) => rect,
-                    Damage::Surface(rect) => surface_view.rect_to_local(rect).to_i32_up().to_buffer(
+                    Damage::Surface(rect) => surface_view.rect_to_local(rect).to_i32_up().surface_to_buffer(
                         self.buffer_scale,
                         self.buffer_transform,
                         &surface_size,
