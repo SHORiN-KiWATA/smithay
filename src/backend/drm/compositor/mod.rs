@@ -3588,6 +3588,16 @@ where
             .underlying_storage(renderer)
             .ok_or(ExportBufferError::NoUnderlyingStorage)?;
 
+        // the output transform we are passed is already inverted to represent CW rotation (this is done to match what the
+        // renderer is doing), but drm and the elements actually use/expect CCW rotation. to solve this we just invert
+        // the transform again here.
+        let transform = plane_transform(
+            element.transform(),
+            is_y_inverted(&underlying_storage),
+            output_transform.invert(),
+        )
+        .ok_or(ExportBufferError::Unsupported)?;
+
         let export_buffer = ExportBuffer::from_underlying_storage(&underlying_storage)
             .ok_or(ExportBufferError::Unsupported)?;
 
@@ -3664,13 +3674,6 @@ where
 
         let src = element.src();
         let dst = output_transform.transform_rect_in(element_geometry, &output_geometry.size);
-        // the output transform we are passed is already inverted to represent CW rotation (this is done to match what the
-        // renderer is doing), but drm and the elements actually use/expect CCW rotation. to solve this we just invert
-        // the transform again here.
-        let transform = apply_output_transform(
-            apply_underlying_storage_transform(element.transform(), &underlying_storage),
-            output_transform.invert(),
-        );
         let alpha = element.alpha();
         let properties = PlaneProperties {
             src,
@@ -4203,100 +4206,35 @@ where
 }
 
 #[inline]
-fn apply_underlying_storage_transform(
-    element_transform: Transform,
-    storage: &UnderlyingStorage<'_>,
-) -> Transform {
+fn is_y_inverted(storage: &UnderlyingStorage<'_>) -> bool {
     match storage {
-        UnderlyingStorage::Wayland(buffer) => {
-            if buffer_y_inverted(buffer).unwrap_or(false) {
-                match element_transform {
-                    Transform::Normal => Transform::Flipped,
-                    Transform::_90 => Transform::Flipped90,
-                    Transform::_180 => Transform::Flipped180,
-                    Transform::_270 => Transform::Flipped270,
-                    Transform::Flipped => Transform::Normal,
-                    Transform::Flipped90 => Transform::_90,
-                    Transform::Flipped180 => Transform::_180,
-                    Transform::Flipped270 => Transform::_270,
-                }
-            } else {
-                element_transform
-            }
-        }
-        UnderlyingStorage::Memory { .. } => element_transform,
-        UnderlyingStorage::SolidColor(_) => element_transform,
+        UnderlyingStorage::Wayland(buffer) => buffer_y_inverted(buffer).unwrap_or(false),
+        UnderlyingStorage::Memory { .. } | UnderlyingStorage::SolidColor(_) => false,
     }
 }
 
+/// Returns how a plane has to turn the buffer of an element for an output, both with CCW rotation.
+///
+/// Returns `None` if the plane would have to mirror it, or if the buffer is stored upside down.
+/// Both are rare, and the former depends on the driver, so the renderer draws such elements.
 #[inline]
-fn apply_output_transform(transform: Transform, output_transform: Transform) -> Transform {
-    match (transform, output_transform) {
-        (Transform::Normal, output_transform) => output_transform,
-
-        (Transform::_90, Transform::Normal) => Transform::_270,
-        (Transform::_90, Transform::_90) => Transform::Normal,
-        (Transform::_90, Transform::_180) => Transform::_90,
-        (Transform::_90, Transform::_270) => Transform::_180,
-        (Transform::_90, Transform::Flipped) => Transform::Flipped270,
-        (Transform::_90, Transform::Flipped90) => Transform::Flipped,
-        (Transform::_90, Transform::Flipped180) => Transform::Flipped90,
-        (Transform::_90, Transform::Flipped270) => Transform::Flipped180,
-
-        (Transform::_180, Transform::Normal) => Transform::_180,
-        (Transform::_180, Transform::_90) => Transform::_270,
-        (Transform::_180, Transform::_180) => Transform::Normal,
-        (Transform::_180, Transform::_270) => Transform::_90,
-        (Transform::_180, Transform::Flipped) => Transform::Flipped180,
-        (Transform::_180, Transform::Flipped90) => Transform::Flipped270,
-        (Transform::_180, Transform::Flipped180) => Transform::Flipped,
-        (Transform::_180, Transform::Flipped270) => Transform::Flipped90,
-
-        (Transform::_270, Transform::Normal) => Transform::_90,
-        (Transform::_270, Transform::_90) => Transform::_180,
-        (Transform::_270, Transform::_180) => Transform::_270,
-        (Transform::_270, Transform::_270) => Transform::Normal,
-        (Transform::_270, Transform::Flipped) => Transform::Flipped90,
-        (Transform::_270, Transform::Flipped90) => Transform::Flipped180,
-        (Transform::_270, Transform::Flipped180) => Transform::Flipped270,
-        (Transform::_270, Transform::Flipped270) => Transform::Flipped,
-
-        (Transform::Flipped, Transform::Normal) => Transform::Flipped,
-        (Transform::Flipped, Transform::_90) => Transform::Flipped90,
-        (Transform::Flipped, Transform::_180) => Transform::Flipped180,
-        (Transform::Flipped, Transform::_270) => Transform::Flipped270,
-        (Transform::Flipped, Transform::Flipped) => Transform::Normal,
-        (Transform::Flipped, Transform::Flipped90) => Transform::_90,
-        (Transform::Flipped, Transform::Flipped180) => Transform::_180,
-        (Transform::Flipped, Transform::Flipped270) => Transform::_270,
-
-        (Transform::Flipped90, Transform::Normal) => Transform::Flipped270,
-        (Transform::Flipped90, Transform::_90) => Transform::Flipped,
-        (Transform::Flipped90, Transform::_180) => Transform::Flipped90,
-        (Transform::Flipped90, Transform::_270) => Transform::Flipped180,
-        (Transform::Flipped90, Transform::Flipped) => Transform::_270,
-        (Transform::Flipped90, Transform::Flipped90) => Transform::Normal,
-        (Transform::Flipped90, Transform::Flipped180) => Transform::_90,
-        (Transform::Flipped90, Transform::Flipped270) => Transform::_180,
-
-        (Transform::Flipped180, Transform::Normal) => Transform::Flipped180,
-        (Transform::Flipped180, Transform::_90) => Transform::Flipped270,
-        (Transform::Flipped180, Transform::_180) => Transform::Flipped,
-        (Transform::Flipped180, Transform::_270) => Transform::Flipped90,
-        (Transform::Flipped180, Transform::Flipped) => Transform::_180,
-        (Transform::Flipped180, Transform::Flipped90) => Transform::_270,
-        (Transform::Flipped180, Transform::Flipped180) => Transform::Normal,
-        (Transform::Flipped180, Transform::Flipped270) => Transform::_90,
-
-        (Transform::Flipped270, Transform::Normal) => Transform::Flipped90,
-        (Transform::Flipped270, Transform::_90) => Transform::Flipped180,
-        (Transform::Flipped270, Transform::_180) => Transform::Flipped270,
-        (Transform::Flipped270, Transform::_270) => Transform::Flipped,
-        (Transform::Flipped270, Transform::Flipped) => Transform::_90,
-        (Transform::Flipped270, Transform::Flipped90) => Transform::_180,
-        (Transform::Flipped270, Transform::Flipped180) => Transform::_270,
-        (Transform::Flipped270, Transform::Flipped270) => Transform::Normal,
+fn plane_transform(
+    element_transform: Transform,
+    y_inverted: bool,
+    output_transform: Transform,
+) -> Option<Transform> {
+    if y_inverted || element_transform.flipped() != output_transform.flipped() {
+        return None;
     }
+
+    // If both are flipped that cancels out, so only the rotation is left.
+    let degrees = 360 + output_transform.degrees() - element_transform.degrees();
+    Some(match degrees % 360 {
+        90 => Transform::_90,
+        180 => Transform::_180,
+        270 => Transform::_270,
+        _ => Transform::Normal,
+    })
 }
 
 #[profiling::function]
@@ -4567,4 +4505,58 @@ fn drm_compositor_is_send() {
 
     is_send::<DrmCompositor<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>>(
     );
+}
+
+#[test]
+fn planes_show_elements_as_the_renderer_does() {
+    use Transform::*;
+
+    // A picture by rows, with a different number for each pixel.
+    type Picture = Vec<Vec<i32>>;
+
+    // The contents of a buffer or an output with that transform, as defined by wl_output.transform:
+    // flipped around a vertical axis first, then rotated counter-clockwise.
+    fn transformed(mut picture: Picture, transform: Transform) -> Picture {
+        if transform.flipped() {
+            picture.iter_mut().for_each(|row| row.reverse());
+        }
+        for _ in 0..transform.degrees() / 90 {
+            let width = picture[0].len();
+            picture = (0..width)
+                .rev()
+                .map(|x| picture.iter().map(|row| row[x]).collect())
+                .collect();
+        }
+        picture
+    }
+
+    let picture: Picture = (0..3).map(|y| (0..4).map(|x| y * 4 + x).collect()).collect();
+    let all = [
+        Normal, _90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270,
+    ];
+    for element in all {
+        for output in all {
+            let buffer = transformed(picture.clone(), element);
+            let expected = transformed(picture.clone(), output);
+
+            match plane_transform(element, false, output) {
+                Some(transform) => {
+                    // The rotation property of planes is counter-clockwise, too.
+                    assert!(!transform.flipped());
+                    assert_eq!(
+                        transformed(buffer, transform),
+                        expected,
+                        "{element:?} on {output:?}"
+                    );
+                }
+                None => {
+                    // No rotation alone can show this.
+                    for rotation in [Normal, _90, _180, _270] {
+                        assert_ne!(transformed(buffer.clone(), rotation), expected);
+                    }
+                }
+            }
+            assert_eq!(plane_transform(element, true, output), None);
+        }
+    }
 }

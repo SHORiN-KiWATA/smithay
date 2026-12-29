@@ -404,6 +404,9 @@ the request was accepted and the extra frame was silently added to the session.
 `DrmCompositor` no longer panics with "Lost track of cursor device" when mapping the cursor buffer
 fails (e.g. with `ENOMEM`). The cursor plane is skipped for that frame instead.
 
+`DrmCompositor` no longer assigns elements to planes that would have to mirror them, but renders them.
+Previously, drivers that support reflections showed some of these mirrored.
+
 ## 0.7.0
 
 ### Breaking changes
