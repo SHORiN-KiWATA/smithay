@@ -4,7 +4,6 @@ use std::sync::Mutex;
 use wayland_server::DisplayHandle;
 use wayland_server::backend::ClientId;
 
-use crate::input::Seat;
 use crate::wayland::Dispatch2;
 use crate::wayland::selection::SelectionTarget;
 use crate::wayland::selection::offer::OfferReplySource;
@@ -71,7 +70,7 @@ where
             .used_sources
             .remove(source)
             .as_ref()
-            .and_then(Seat::<D>::from_resource)
+            .and_then(|seat| seat.get::<D>())
         {
             Some(seat) => seat,
             None => return,

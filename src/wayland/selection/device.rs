@@ -1,10 +1,11 @@
 use wayland_protocols::ext::data_control::v1::server::ext_data_control_device_v1::ExtDataControlDeviceV1;
 use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1 as PrimaryDevice;
 use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::ZwlrDataControlDeviceV1;
-use wayland_server::Resource;
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_data_device::WlDataDevice;
-use wayland_server::protocol::wl_seat::WlSeat;
+use wayland_server::{Client, Resource};
+
+use crate::input::{Seat, SeatHandler};
 
 use super::data_device::DataDeviceUserData;
 use super::ext_data_control::ExtDataControlDeviceUserData;
@@ -38,6 +39,10 @@ impl SelectionDevice {
         selection_dispatch!(self; Self(device) => device.version())
     }
 
+    pub fn client(&self) -> Option<Client> {
+        selection_dispatch!(self; Self(device) => device.client())
+    }
+
     pub fn id(&self) -> ObjectId {
         selection_dispatch!(self; Self(device) => device.id())
     }
@@ -51,24 +56,24 @@ impl SelectionDevice {
         }
     }
 
-    /// [`WlSeat`] associated with this device.
-    pub fn seat(&self) -> WlSeat {
+    /// The [`Seat`] whose selections this device works on.
+    pub fn seat<D: SeatHandler + 'static>(&self) -> Option<Seat<D>> {
         match self {
             SelectionDevice::DataDevice(device) => {
                 let data: &DataDeviceUserData = device.data().unwrap();
-                data.wl_seat.clone()
+                Seat::from_resource(&data.wl_seat)
             }
             SelectionDevice::Primary(device) => {
                 let data: &PrimaryDeviceUserData = device.data().unwrap();
-                data.wl_seat.clone()
+                Seat::from_resource(&data.wl_seat)
             }
             SelectionDevice::WlrDataControl(device) => {
                 let data: &DataControlDeviceUserData = device.data().unwrap();
-                data.wl_seat.clone()
+                data.seat.get()
             }
             SelectionDevice::ExtDataControl(device) => {
                 let data: &ExtDataControlDeviceUserData = device.data().unwrap();
-                data.wl_seat.clone()
+                data.seat.get()
             }
         }
     }

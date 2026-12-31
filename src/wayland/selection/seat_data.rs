@@ -1,10 +1,50 @@
+use std::any::Any;
+use std::fmt;
+use std::sync::Arc;
+
 use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::EVT_PRIMARY_SELECTION_SINCE;
 use wayland_server::protocol::wl_data_device::WlDataDevice;
 use wayland_server::{Client, DisplayHandle, Resource};
 
 use super::device::SelectionDevice;
+use super::ext_data_control::ExtDataControlDeviceUserData;
 use super::offer::{OfferReplySource, SelectionOffer};
+use super::wlr_data_control::DataControlDeviceUserData;
 use super::{SelectionHandler, SelectionTarget};
+use crate::input::{Seat, SeatHandler, WeakSeat};
+
+/// A [`WeakSeat`] for user data that doesn't know the type of the state.
+#[derive(Clone)]
+pub(crate) struct SelectionSeat {
+    seat: Arc<dyn Any + Send + Sync>,
+    /// Whether the client asked for another seat.
+    replaced: bool,
+}
+
+impl SelectionSeat {
+    pub fn new<D: SeatHandler + 'static>(seat: &Seat<D>, replaced: bool) -> Self {
+        Self {
+            seat: Arc::new(seat.downgrade()),
+            replaced,
+        }
+    }
+
+    /// Whether the client asked for another seat.
+    pub fn is_replaced(&self) -> bool {
+        self.replaced
+    }
+
+    /// Get the seat, unless it has been removed since.
+    pub fn get<D: SeatHandler + 'static>(&self) -> Option<Seat<D>> {
+        self.seat.downcast_ref::<WeakSeat<D>>()?.upgrade()
+    }
+}
+
+impl fmt::Debug for SelectionSeat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SelectionSeat").finish_non_exhaustive()
+    }
+}
 
 /// Seat data used to handle regular selection operations.
 ///
@@ -30,6 +70,24 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     /// Register a new [SelectionDevice] into [SeatData].
     pub fn add_device(&mut self, device: SelectionDevice) {
         self.known_devices.push(device);
+    }
+
+    /// Whether the client has a data control device that it asked for on this very seat.
+    pub fn has_own_data_control(&self, client: &Client) -> bool {
+        self.known_devices.iter().any(|device| {
+            let replaced = match device {
+                SelectionDevice::WlrDataControl(device) => {
+                    let data: &DataControlDeviceUserData = device.data().unwrap();
+                    data.seat.is_replaced()
+                }
+                SelectionDevice::ExtDataControl(device) => {
+                    let data: &ExtDataControlDeviceUserData = device.data().unwrap();
+                    data.seat.is_replaced()
+                }
+                SelectionDevice::DataDevice(_) | SelectionDevice::Primary(_) => return false,
+            };
+            !replaced && device.client().as_ref() == Some(client)
+        })
     }
 
     /// Get the iterator over [`WlDataDevice`]. Mostly used for the drag and drop handling.

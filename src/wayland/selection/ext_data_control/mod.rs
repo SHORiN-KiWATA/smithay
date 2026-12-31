@@ -61,7 +61,6 @@ use std::collections::HashMap;
 use wayland_protocols::ext::data_control::v1::server::ext_data_control_manager_v1::ExtDataControlManagerV1;
 use wayland_protocols::ext::data_control::v1::server::ext_data_control_source_v1::ExtDataControlSourceV1;
 use wayland_server::backend::GlobalId;
-use wayland_server::protocol::wl_seat::WlSeat;
 use wayland_server::{Client, DisplayHandle, GlobalDispatch};
 
 mod device;
@@ -72,11 +71,30 @@ pub use source::ExtDataControlSourceUserData;
 
 use super::SelectionHandler;
 use super::primary_selection::PrimarySelectionState;
+use super::seat_data::SelectionSeat;
+use crate::input::Seat;
 
 /// Access the data control state.
 pub trait DataControlHandler: Sized + SelectionHandler {
     /// [`DataControlState`] getter.
     fn data_control_state(&mut self) -> &mut DataControlState;
+
+    /// Chooses the seat that a new data control device works on.
+    ///
+    /// `seat` is the one that the client asked for. Returning another one makes the device read and
+    /// set the selections of that seat instead, for its whole lifetime. The client doesn't get to
+    /// know about it.
+    ///
+    /// Some clients take any seat, so this helps when one of them isn't meant for all clients.
+    ///
+    /// Others handle every seat. If the client also has a device that it asked for on the returned
+    /// seat, only that one can set the selections, and what it sets with this one is cancelled right
+    /// away. Otherwise, clients that answer each new selection with one of their own, to keep it
+    /// when the program that it came from exits, would take turns with themselves forever.
+    fn data_control_seat(&mut self, client: &Client, seat: Seat<Self>) -> Seat<Self> {
+        let _ = client;
+        seat
+    }
 }
 
 /// State of the data control.
@@ -87,7 +105,7 @@ pub struct DataControlState {
     ///
     /// Protocol states that each source can only be used once. We
     /// also use it during destruction to get seat data.
-    pub(crate) used_sources: HashMap<ExtDataControlSourceV1, WlSeat>,
+    pub(crate) used_sources: HashMap<ExtDataControlSourceV1, SelectionSeat>,
 }
 
 impl DataControlState {
@@ -151,7 +169,7 @@ mod handlers {
     use crate::input::Seat;
     use crate::wayland::selection::SelectionTarget;
     use crate::wayland::selection::device::SelectionDevice;
-    use crate::wayland::selection::seat_data::SeatData;
+    use crate::wayland::selection::seat_data::{SeatData, SelectionSeat};
     use crate::wayland::{Dispatch2, GlobalDispatch2};
 
     use super::DataControlHandler;
@@ -196,7 +214,7 @@ mod handlers {
     {
         fn request(
             &self,
-            _handler: &mut D,
+            handler: &mut D,
             client: &wayland_server::Client,
             _resource: &ExtDataControlManagerV1,
             request: <ExtDataControlManagerV1 as wayland_server::Resource>::Request,
@@ -210,13 +228,15 @@ mod handlers {
                 ext_data_control_manager_v1::Request::GetDataDevice { id, seat: wl_seat } => {
                     match Seat::<D>::from_resource(&wl_seat) {
                         Some(seat) => {
+                            let asked_for = seat.clone();
+                            let seat = handler.data_control_seat(client, seat);
                             seat.user_data()
                                 .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
 
                             let device = SelectionDevice::ExtDataControl(data_init.init(
                                 id,
                                 ExtDataControlDeviceUserData {
-                                    wl_seat,
+                                    seat: SelectionSeat::new(&seat, seat != asked_for),
                                     primary: self.primary,
                                 },
                             ));

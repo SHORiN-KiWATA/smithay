@@ -4,14 +4,12 @@ use std::sync::Arc;
 use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_device_v1::{
     self, ZwlrDataControlDeviceV1,
 };
-use wayland_server::protocol::wl_seat::WlSeat;
 use wayland_server::{Client, DisplayHandle, Resource};
 
-use crate::input::Seat;
 use crate::wayland::Dispatch2;
 use crate::wayland::selection::device::SelectionDevice;
 use crate::wayland::selection::offer::OfferReplySource;
-use crate::wayland::selection::seat_data::SeatData;
+use crate::wayland::selection::seat_data::{SeatData, SelectionSeat};
 use crate::wayland::selection::source::SelectionSourceProvider;
 use crate::wayland::selection::{SelectionSource, SelectionTarget};
 
@@ -21,7 +19,8 @@ use super::DataControlHandler;
 #[doc(hidden)]
 pub struct DataControlDeviceUserData {
     pub(crate) primary_selection_filter: Arc<Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>>,
-    pub(crate) wl_seat: WlSeat,
+    /// The seat that the device works on, see [`DataControlHandler::data_control_seat`].
+    pub(crate) seat: SelectionSeat,
 }
 
 impl<D> Dispatch2<ZwlrDataControlDeviceV1, D> for DataControlDeviceUserData
@@ -38,7 +37,7 @@ where
         dh: &DisplayHandle,
         _: &mut wayland_server::DataInit<'_, D>,
     ) {
-        let seat = match Seat::<D>::from_resource(&self.wl_seat) {
+        let seat = match self.seat.get::<D>() {
             Some(seat) => seat,
             None => return,
         };
@@ -50,7 +49,7 @@ where
                     if handler
                         .data_control_state()
                         .used_sources
-                        .insert(source.clone(), self.wl_seat.clone())
+                        .insert(source.clone(), self.seat.clone())
                         .is_some()
                     {
                         resource.post_error(
@@ -63,6 +62,21 @@ where
 
                 seat.user_data()
                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+
+                // The client sets the selection of this seat with its other device.
+                if self.seat.is_replaced()
+                    && seat
+                        .user_data()
+                        .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                        .unwrap()
+                        .borrow()
+                        .has_own_data_control(client)
+                {
+                    if let Some(source) = source {
+                        source.cancelled();
+                    }
+                    return;
+                }
 
                 let source = source.map(SelectionSourceProvider::WlrDataControl);
 
@@ -89,7 +103,7 @@ where
                     if handler
                         .data_control_state()
                         .used_sources
-                        .insert(source.clone(), self.wl_seat.clone())
+                        .insert(source.clone(), self.seat.clone())
                         .is_some()
                     {
                         resource.post_error(
@@ -102,6 +116,21 @@ where
 
                 seat.user_data()
                     .insert_if_missing(|| RefCell::new(SeatData::<D::SelectionUserData>::new()));
+
+                // The client sets the selection of this seat with its other device.
+                if self.seat.is_replaced()
+                    && seat
+                        .user_data()
+                        .get::<RefCell<SeatData<D::SelectionUserData>>>()
+                        .unwrap()
+                        .borrow()
+                        .has_own_data_control(client)
+                {
+                    if let Some(source) = source {
+                        source.cancelled();
+                    }
+                    return;
+                }
 
                 let source = source.map(SelectionSourceProvider::WlrDataControl);
 
@@ -137,7 +166,7 @@ where
         _client: wayland_server::backend::ClientId,
         resource: &ZwlrDataControlDeviceV1,
     ) {
-        if let Some(seat) = Seat::<D>::from_resource(&self.wl_seat) {
+        if let Some(seat) = self.seat.get::<D>() {
             if let Some(seat_data) = seat.user_data().get::<RefCell<SeatData<D::SelectionUserData>>>() {
                 seat_data.borrow_mut().retain_devices(|ndd| match ndd {
                     SelectionDevice::WlrDataControl(ndd) => ndd != resource,

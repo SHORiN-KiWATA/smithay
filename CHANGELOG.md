@@ -179,6 +179,10 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
 
 ### Additions
 
+- `DataControlHandler::data_control_seat` (for both the wlr and the ext protocol)
+  lets compositors choose the seat that a new data control device works on. By
+  default, it's the one that the client asked for.
+
 - `TouchHandle::last_down` gives the serial of the last `wl_touch.down` sent to
   a client, similar to `PointerHandle::last_enter`, so that compositors can
   accept xdg-activation tokens created after a tap. anvil now does.

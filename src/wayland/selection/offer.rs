@@ -16,17 +16,15 @@ use wayland_server::backend::ObjectId;
 use wayland_server::backend::protocol::Message;
 use wayland_server::backend::{ClientId, Handle, ObjectData};
 use wayland_server::protocol::wl_data_offer;
-use wayland_server::protocol::wl_seat::WlSeat;
 use wayland_server::{Resource, protocol::wl_data_offer::WlDataOffer};
 use wl_data_offer::Request as DataOfferRequest;
 use zwlr_data_control_offer_v1::Request as DataControlRequest;
 use zwp_primary_selection_offer_v1::Request as PrimaryRequest;
 
-use crate::input::Seat;
-
 use super::SelectionHandler;
 use super::device::{DataDeviceKind, SelectionDevice};
 use super::private::selection_dispatch;
+use super::seat_data::SelectionSeat;
 use super::source::{CompositorSelectionProvider, SelectionSourceProvider};
 
 #[derive(Debug, Clone)]
@@ -80,7 +78,7 @@ impl SelectionOffer {
         let device_kind = device.device_kind();
         let data = Arc::new(OfferReplyData {
             device_kind,
-            seat: device.seat(),
+            seat: device.seat::<D>().map(|seat| SelectionSeat::new(&seat, false)),
             source: data,
         });
         let backend = dh.backend_handle();
@@ -116,7 +114,7 @@ impl SelectionOffer {
 struct OfferReplyData<U: Clone + Send + Sync + 'static> {
     device_kind: DataDeviceKind,
     source: OfferReplySource<U>,
-    seat: WlSeat,
+    seat: Option<SelectionSeat>,
 }
 
 impl<D> ObjectData<D> for OfferReplyData<D::SelectionUserData>
@@ -182,7 +180,7 @@ where
                     source.send(mime_type, fd);
                 }
                 OfferReplySource::Compositor(source) => {
-                    if let Some(seat) = Seat::<D>::from_resource(&self.seat) {
+                    if let Some(seat) = self.seat.as_ref().and_then(|seat| seat.get::<D>()) {
                         handle.send_selection(source.ty, mime_type, fd, seat, &source.user_data);
                     }
                 }
